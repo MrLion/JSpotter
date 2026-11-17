@@ -251,6 +251,105 @@ REFERRAL_PATTERNS = [
     r"recommended you for",
 ]
 
+# Request/decision language: anything that asks the candidate to DO something.
+# An "update" class must never absorb a real ask, so these veto it.
+REQUEST_PATTERNS = [
+    r"\bplease\b",
+    r"let me know",
+    r"\brsvp\b",
+    r"\b(?:reply|respond|response)\b",
+    r"confirm (?:your|the|attendance|if)",
+    r"\bschedul",
+    r"availability",
+    r"\bbook\b",
+    r"(?:pick|select|choose) a (?:time|slot|day)",
+    r"\bsend me\b",
+    r"\bdeadline\b",
+    r"\bexpir",
+    r"action (?:required|needed)",
+    r"are you (?:still )?interested",
+    r"would you like",
+    r"\bjoin (?:us|me|the call)\b",
+]
+
+# Quoted-history markers. A reply carries the whole thread beneath it; reading
+# that history as if it were the new message is how an informative chase note
+# inherits the "interview is confirmed" line from two weeks earlier
+# (2026-11-16 Kforce: 40,553-char body, 2,459 chars of actual new content,
+# classified "interview" from 4 patterns that existed only in the quote).
+QUOTE_MARKERS = [
+    r"^-{2,}\s*original message\s*-{2,}",
+    r"^on .{4,120}\bwrote:$",
+    r"^from:\s.+$",                 # Outlook/Kforce block header
+    r"^_{10,}$",                    # Outlook divider
+    r"^sent from my ",
+    r"^>{1,}\s",
+]
+
+# Known automated senders — never treated as a human "update".
+AUTOMATED_SENDER = r"(?:no-?reply|do-?not-?reply|notifications?@|alerts@|jobs-noreply|mailer|automated)"
+
+
+def strip_quoted(body):
+    """Return only the newly-written part of an email body.
+
+    Replies repeat the entire thread below the new text. Classification must
+    read what the sender just wrote, not the history it quotes, or a stale
+    "your interview is confirmed" line keeps re-classifying every later
+    follow-up as an action item.
+
+    Cuts at the first quoted-history marker and drops residual `>`-quoted
+    lines. Falls back to the original body when the cut would leave nothing
+    substantive (a pure quoted forward, or a body with no markers at all).
+    """
+    if not body:
+        return ""
+    lines = body.replace("\r\n", "\n").split("\n")
+    cut = len(lines)
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        low = stripped.lower()
+        if any(re.match(p, low) or re.match(p, stripped) for p in QUOTE_MARKERS):
+            cut = idx
+            break
+    newest = lines[:cut]
+    kept = [ln for ln in newest if not ln.lstrip().startswith(">")]
+    text = "\n".join(kept).strip()
+    # Nothing usable left (or the "new" part is just a signature stub while
+    # the rest was quoted) — keep the original so we never classify on nothing.
+    if len(text) < 40:
+        return body
+    return text
+
+
+# Signature / disclaimer markers. Request-language checks must not read these:
+# a "please" inside "please do not reply / refer a friend" boilerplate is not
+# an ask aimed at the candidate, but it vetoed the update class on the very
+# first real case (Kforce, 2026-11-16).
+SIGNATURE_MARKERS = [
+    r"^refer a friend",
+    r"^please do not reply",
+    r"^do not reply",
+    r"^this (?:email|message) ",
+    r"^confidential",
+    r"^unsubscribe",
+    r"^©",
+    r"<tel:",
+]
+
+
+def human_part(text):
+    """Text before the signature/disclaimer block (whole text if none found)."""
+    lines = text.split("\n")
+    for idx, line in enumerate(lines):
+        low = line.strip().lower()
+        if low and any(re.search(p, low) for p in SIGNATURE_MARKERS):
+            return "\n".join(lines[:idx]).strip()
+    return text.strip()
+
+
 # Known non-employer / newsletter senders to exclude entirely.
 # (amazon.jobs is intentionally NOT here — Amazon sends referral and
 # application-confirmation emails that we now want to classify.)
@@ -399,6 +498,20 @@ def classify(subject, body):
     if any(re.search(p, subject_l) for p in INTERVIEW_PATTERNS):
         return "interview"
 
+    # Informative update: a human reply inside an ongoing recruiting thread
+    # that asks the candidate for NOTHING. Deliberately last, so it can never
+    # outrank a decision, a confirmation or a scheduling request — and gated
+    # three ways (reply subject + recruiting context + no request language)
+    # so a marketing blast sharing a role name cannot masquerade as an update.
+    is_reply = bool(re.match(r"\s*(?:re|aw|sv|fw)\s*:", subject_l))
+    if (
+        is_reply
+        and not re.search(AUTOMATED_SENDER, subject_l)
+        and _any_match(RECRUITING_CONTEXT_PATTERNS, haystack)
+        and not _any_match(REQUEST_PATTERNS, human_part(body).lower())
+    ):
+        return "update"
+
     return None
 
 
@@ -456,7 +569,11 @@ def main():
                 continue
 
             body = get_message_body(account, mid)
-            etype = classify(subject, body)
+            # Classify the NEW text only — quoted thread history made every
+            # follow-up re-inherit its thread's original "interview confirmed"
+            # line (Kforce, 2026-11-16). The full body stays available for
+            # context/snippet; the decision sees strip_quoted(body).
+            etype = classify(subject, strip_quoted(body))
             if etype:
                 candidates.append({
                     "account": account,
