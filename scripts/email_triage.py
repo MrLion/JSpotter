@@ -350,6 +350,24 @@ def human_part(text):
     return text.strip()
 
 
+# Reminder / "coming up" notices for an interview that is ALREADY booked.
+# These match every interview pattern (they contain the word) yet ask the
+# candidate for nothing — the scheduling happened earlier. Real case: a
+# Cotiviti "Reminder: Your Cotiviti interview ... is on Monday" email was
+# stamped "🎯 Interview — Action needed" on 2026-11-29.
+REMINDER_SUBJECT_PATTERNS = [
+    r"^\s*(?:re\s*:\s*)?reminder\b",
+    r"\breminder:\s",
+    r"\binterview reminder\b",
+    r"\bupcoming interview\b",
+]
+REMINDER_BODY_PATTERNS = [
+    r"your interview .{0,60}is (?:coming up|on|scheduled for|tomorrow|today)",
+    r"\binterview is coming up\b",
+    r"\bstarts? in \d+ (?:hour|minute|day)",
+    r"\bbegin(?:s|ning)? in \d+ (?:hour|minute)",
+]
+
 # Known non-employer / newsletter senders to exclude entirely.
 # (amazon.jobs is intentionally NOT here — Amazon sends referral and
 # application-confirmation emails that we now want to classify.)
@@ -473,6 +491,15 @@ def classify(subject, body):
 
     # Strong scheduling / recruiter-call signal — an actual request to meet
     # overrides a generic "thank you for applying" confirmation line.
+    # A reminder for an ALREADY-BOOKED interview is checked first: it repeats
+    # the appointment rather than proposing one, so it must not inherit the
+    # "action needed" label that a genuine scheduling request earns.
+    if (
+        _any_match(REMINDER_SUBJECT_PATTERNS, subject_l)
+        or _any_match(REMINDER_BODY_PATTERNS, haystack)
+    ) and _any_match(INTERVIEW_PATTERNS + STRONG_INTERVIEW_PATTERNS, haystack):
+        return "reminder"
+
     if any(re.search(p, haystack) for p in STRONG_INTERVIEW_PATTERNS):
         return "interview"
 
