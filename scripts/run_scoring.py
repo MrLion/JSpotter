@@ -356,4 +356,17 @@ def main():
 
 
 if __name__ == "__main__":
+    # --jd <job_id|URL>: print the JD text exactly as the scorer sees it,
+    # via the same guest-API fetch used for scoring (verify-before-score).
+    if len(sys.argv) > 2 and sys.argv[1] == "--jd":
+        target = sys.argv[2].strip()
+        url = target if "/" in target else \
+            f"https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/{target}"
+        text = fetch_job_description(url)
+        if text:
+            print(text)
+        else:
+            print(f"No JD text retrieved for {target}", file=sys.stderr)
+            sys.exit(1)
+        sys.exit(0)
     main()

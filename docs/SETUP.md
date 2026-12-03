@@ -170,6 +170,9 @@ python3 scripts/journal.py --add output/linkedin_extract.json
 
 # Fetch descriptions and score all new jobs
 python3 scripts/run_scoring.py
+
+# Print a single job's JD text exactly as the scorer sees it (guest-API fetch)
+python3 scripts/run_scoring.py --jd 4497126072
 ```
 
 **Cross-source dedup:** Jobs are deduplicated across LinkedIn and Dice using three layers:
