@@ -246,6 +246,10 @@ The Salary Estimate column is populated from two sources: Adzuna non-predicted s
 - **Medium:** 65-79
 - **Low:** <65
 
+## Positioning Layer (run BEFORE authoring — Dec 2026 addition)
+
+Positioning analysis precedes tailoring. Qualification fit and positioning strength are separate dimensions — a resume can pass every keyword check and still read as the wrong type of professional. Sequence: employer-intent analysis (map explicit JD requirements to the inferred problem the employer is hiring someone to solve) → generate ≥3 competing candidate archetypes and score them (employer relevance × evidence strength × competitive scarcity) → position at the intersection of relevance and rarity → apply a credibility ceiling (claims score well-supported / requires qualification / unsupported; unsupported claims become prohibited_claims) → score every engagement on career value AND positioning value (they diverge; positioning value governs bullet selection, ordering, and emphasis) → write the positioning brief into the packet JSON under `positioning` before authoring anything. The tailoring step executes the brief; it does not re-litigate it. An advisory positioning score can be recorded: P = Σ(wᵢ·sᵢ)/Σ(wᵢ) − R over employer relevance .25 / evidence strength .25 / competitive differentiation .20 / narrative coherence .15 / seniority alignment .10 / ATS alignment .05, minus R (credibility risk penalty for stretches the document actually ships).
+
 ## Quality Gates
 
 ### Gate 1: Technical (automated, instant)
@@ -255,6 +259,7 @@ The Salary Estimate column is populated from two sources: Adzuna non-predicted s
 ### Gate 2: Human Review (LLM subagent, ~2 min)
 - HR perspective + Hiring Manager perspective
 - Threshold: configurable via `config.json → resume_tailoring.human_review_threshold` (default 70)
+- **Positioning mandate (Dec 2026):** when the packet carries a `positioning` brief, the reviewer first answers the perception test — "what type of professional does this page read as, without being shown the JD" — and whether it matches the brief's primary_identity. A mismatch is a REPOSITIONING verdict (return to the positioning step for fresh archetype generation), not a copy-rewrite verdict. The reviewer also confirms the anticipated objections are handled with their intended answer class (concede / counter / silence) and that no prohibited claim appears in the PDF or cover letter.
 
 Only resumes passing both gates get clean PDFs. Resumes below Gate 2 threshold still get PDFs but with review notes appended.
 

@@ -18,6 +18,15 @@ Use this template for LLM-based resume quality review (Gate 2).
 4. DOMAIN CREDIBILITY (15 pts): Does the candidate understand the industry/domain?
 5. DIFFERENTIATION (15 pts): What makes this candidate memorable?
 
+## Positioning Perception Test (when a positioning brief is supplied)
+
+Run this FIRST, before any scoring. The packet carries a `positioning` brief: primary_identity (the professional type the page means to present), anticipated_objections, and prohibited_claims.
+
+1. **Perception test:** Read the resume blind (JD not shown to a third reader — for the single-reviewer flow, self-assess as if cold). State: "this reads as <type of professional>." Compare to primary_identity. Match → record as `positioning_alignment: "match"`. Mismatch → verdict becomes REPOSITIONING, not FAIL-rewrite: the fix is new positioning strategy, not more copy editing.
+2. **Positioning-alignment score (0-100):** how consistently summary, strengths, highlights, and cover letter express the brief's primary_identity, with primary evidence leading and deprioritized engagements absent.
+3. **Objection handling:** verify each anticipated objection got its intended answer class — concede (plain, in the letter), counter (a differentiator bridge), silence (never spotlighted).
+4. **Prohibited claims:** confirm no prohibited claim appears in the PDF or cover letter. Any occurrence is an automatic HM issue, not a nit.
+
 ## Output Format
 
 ```json
@@ -27,10 +36,13 @@ Use this template for LLM-based resume quality review (Gate 2).
   "hm_score": <0-100>,
   "combined_score": <average>,
   "threshold": 70,
-  "status": "PASS" | "FAIL",
+  "status": "PASS" | "FAIL" | "REPOSITIONING",
+  "perception_test": "this reads as <type of professional>",
+  "positioning_alignment": "match | partial | mismatch",
+  "positioning_alignment_score": <0-100>,
   "hr_issues": [...],
   "hm_issues": [...],
-  "regenerate_feedback": "If FAIL, specific fix instructions"
+  "regenerate_feedback": "If FAIL, specific fix instructions; if REPOSITIONING, return to the positioning strategy step"
 }
 ```
 

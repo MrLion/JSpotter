@@ -25,9 +25,10 @@ Full setup guide: [docs/SETUP.md](docs/SETUP.md)
 1. **Search** — scans LinkedIn for jobs matching your criteria
 2. **Score** — each job gets a match score (domain fit, skills, seniority, location, certifications)
 3. **Prioritize** — jobs sorted into High / Medium / Low priority
-4. **Tailor** — generates a resume and cover letter tailored to each job description
-5. **Review** — automated quality checks + AI review from recruiter and hiring manager perspectives
-6. **Track** — job status (Not Applied → Applied → Interview → Rejected) with color coding
+4. **Position** — employer-intent analysis, competing candidate archetypes, engagement evidence prioritized by positioning value (not just career value), and a positioning brief that governs every tailoring decision
+5. **Tailor** — generates a resume and cover letter executing the positioning brief (identity → strengths → evidence → objections)
+6. **Review** — automated quality checks + AI review from recruiter and hiring manager perspectives, including a blind perception test that verifies the page reads as the intended professional identity
+7. **Track** — job status (Not Applied → Applied → Interview → Rejected) with color coding
 
 ## Daily Automation
 

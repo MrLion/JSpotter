@@ -51,6 +51,7 @@ JOB DESCRIPTION:
 
 Produce a single JSON object with these fields:
 - url, company, title
+- positioning: the approved positioning brief (employer_intent, primary_identity, value_proposition, differentiators, primary_evidence, supporting_evidence, deprioritize, anticipated_objections with answer_class, prohibited_claims, narrative, archetypes_considered) — supplied by the parent agent; EXECUTE it, do not re-litigate or redefine the identity. Every component must express primary_identity consistently; never ship a prohibited claim.
 - tailored_summary: 2-3 sentences, plain factual tone
 - tailored_strengths: array of 7-8 simple labels (2-4 words each)
 - tailored_highlights: array of 3-4 objects with "header" and "bullets". FIRST must be the primary employer as one entry with 4-5 bullets using the formula.
