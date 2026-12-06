@@ -368,7 +368,8 @@ def main():
     # Validate and auto-fix before generating PDFs
     # sep 2026 fix C: these markers in a validator error mean the entry is a content-level
     # drift (numeric corruption, header-date mismatch, JD graft) — generate NO PDF for it.
-    _SEMANTIC_ERROR_MARKERS = ('numeric corruption', 'header dates', 'JD-graft')
+    _SEMANTIC_ERROR_MARKERS = ('numeric corruption', 'header dates', 'JD-graft',
+                               'not verbatim from MASTER_PROFILE')
     if not skip_validation:
         from validate_tailoring import validate_entry, validate_and_fix
         fixed_count = 0

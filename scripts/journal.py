@@ -15,10 +15,16 @@ Usage:
   python3 journal.py --remove-all-medlow              # remove all Medium/Low Not-Applied jobs
   python3 journal.py --remove --remove-stale-not-applied 30   # remove Not-Applied jobs older than 30 days
   python3 journal.py --status                          # show summary stats
+  python3 journal.py --dedupe                          # report rows sharing a LinkedIn numeric job id
+  python3 journal.py --dedupe --apply                  # remove the duplicates (timestamped backup first)
+  python3 journal.py --show --company "Acme"           # read rows without writing
+  python3 journal.py --show --job-id <job-id>          # exact Job ID lookup
 """
 
 import argparse
 import json
+import re
+import shutil
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -497,6 +503,149 @@ def remove_jobs(company=None, title=None, url=None, path=JOURNAL_PATH, all_medlo
     return removed
 
 
+def _linkedin_numeric_id(*values):
+    """Return the trailing numeric LinkedIn posting id from the first value that has one."""
+    for value in values:
+        ids = re.findall(r'\d{6,}', str(value or ''))
+        if ids:
+            return ids[-1]
+    return None
+
+
+def dedupe_jobs(path=JOURNAL_PATH, apply=False):
+    """Report (and optionally remove) rows that share a LinkedIn numeric job id.
+
+    One requisition can be added under several slug URLs that all end in the same
+    numeric id, so URL-string dedupe misses the duplicate. This groups Jobs rows by
+    (company, trailing numeric id). The keeper is chosen by: non-Not-Applied status,
+    then a populated Match Score, then the earliest row. Different posting ids with
+    the same company/title are NOT touched — those are reposts or sibling requisitions
+    and remain a user decision.
+
+    Args:
+        path: Journal workbook path.
+        apply: False prints the plan only. True writes a timestamped backup beside
+            the journal, deletes the duplicate rows, and saves.
+
+    Returns:
+        list of (numeric_id, keeper, removals) tuples, where keeper/removals are
+        row dicts. Empty when no duplicates exist.
+    """
+    wb = load_workbook(str(path))
+    ws = wb['Jobs']
+    hdr = [c.value for c in ws[1]]
+
+    def _col(name):
+        return hdr.index(name) + 1 if name in hdr else None
+
+    comp_c, title_c = _col('Company'), _col('Job Title')
+    url_c, id_c = _col('Job URL'), _col('Job ID')
+    status_c, score_c = _col('Status'), _col('Match Score')
+    found_c = _col('Date Found')
+
+    groups = {}
+    for row in ws.iter_rows(min_row=2):
+        r = row[0].row
+        company = str(row[comp_c - 1].value or '') if comp_c else ''
+        if not company:
+            continue
+        job_id = str(row[id_c - 1].value or '') if id_c else ''
+        url = str(row[url_c - 1].value or '') if url_c else ''
+        numeric_id = _linkedin_numeric_id(job_id, url)
+        if not numeric_id:
+            continue
+        groups.setdefault((company.lower(), numeric_id), []).append({
+            'row': r,
+            'company': company,
+            'title': str(row[title_c - 1].value or '') if title_c else '',
+            'status': str(row[status_c - 1].value or '') if status_c else '',
+            'match_score': row[score_c - 1].value if score_c else None,
+            'date_found': row[found_c - 1].value if found_c else None,
+        })
+
+    duplicates = {k: v for k, v in groups.items() if len(v) > 1}
+    if not duplicates:
+        print("No duplicate LinkedIn job IDs found.")
+        wb.close()
+        return []
+
+    plan = []
+    for (_, numeric_id), rows in sorted(duplicates.items(), key=lambda kv: kv[0][1]):
+        def _keep_key(item):
+            has_history = 0 if item['status'] in ('', 'Not Applied') else 1
+            is_scored = 1 if item['match_score'] not in (None, '') else 0
+            return (-has_history, -is_scored, item['row'])
+        ranked = sorted(rows, key=_keep_key)
+        keeper, removals = ranked[0], ranked[1:]
+        plan.append((numeric_id, keeper, removals))
+        print(f"DUPLICATE LinkedIn {numeric_id} — keep row {keeper['row']}: "
+              f"{keeper['company']} — {keeper['title']} "
+              f"[{keeper['status'] or 'Not Applied'}; match={keeper['match_score']}]")
+        for item in removals:
+            print(f"  remove row {item['row']}: {item['company']} — {item['title']} "
+                  f"[{item['status'] or 'Not Applied'}; match={item['match_score']}]")
+
+    if not apply:
+        total = sum(len(removals) for _, _, removals in plan)
+        print(f"\n{total} duplicate row(s) across {len(plan)} job ID(s). "
+              f"Re-run with --apply to remove (a timestamped backup is written first).")
+        wb.close()
+        return plan
+
+    stamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+    path = Path(path)
+    backup = path.with_name(f"{path.stem}_backup_{stamp}{path.suffix}")
+    shutil.copy2(str(path), str(backup))
+
+    to_delete = sorted({item['row'] for _, _, removals in plan for item in removals}, reverse=True)
+    for r in to_delete:
+        ws.delete_rows(r)
+    wb.save(str(path))
+    wb.close()
+    print(f"\nRemoved {len(to_delete)} duplicate row(s). Backup: {backup}")
+    print("Row numbers shifted — re-resolve kept rows by Job ID before any status write.")
+    return plan
+
+
+def show_jobs(path=JOURNAL_PATH, company=None, title=None, location=None, job_id=None, url=None):
+    """Print matching Jobs rows for read-only verification. No writes.
+
+    Filters are case-insensitive substrings except job_id, which is exact. This is
+    the supported replacement for ad-hoc openpyxl reads of journal.xlsx.
+
+    Returns the number of matching rows.
+    """
+    wb = load_workbook(str(path))
+    ws = wb['Jobs']
+    matched = 0
+    for row in ws.iter_rows(min_row=2):
+        row_company = str(row[JOBS_COL_INDEX['company'] - 1].value or '')
+        row_title = str(row[JOBS_COL_INDEX['title'] - 1].value or '')
+        row_location = str(row[JOBS_COL_INDEX['location'] - 1].value or '')
+        row_job_id = str(row[JOBS_COL_INDEX['job_id'] - 1].value or '')
+        row_url = str(row[JOBS_COL_INDEX['url'] - 1].value or '')
+        if company and company.lower() not in row_company.lower():
+            continue
+        if title and title.lower() not in row_title.lower():
+            continue
+        if location and location.lower() not in row_location.lower():
+            continue
+        if job_id and job_id.lower() != row_job_id.lower():
+            continue
+        if url and url.lower() not in row_url.lower():
+            continue
+        matched += 1
+        print(f"[{row[0].row}] {row_company} — {row_title} | {row_location} | "
+              f"{row[JOBS_COL_INDEX['work_mode'] - 1].value or ''} | "
+              f"match={row[JOBS_COL_INDEX['match_score'] - 1].value} | "
+              f"ats={row[JOBS_COL_INDEX['ats_score'] - 1].value} | "
+              f"{row[JOBS_COL_INDEX['status'] - 1].value or ''} | {row_job_id}")
+    wb.close()
+    if not matched:
+        print("No matching jobs.")
+    return matched
+
+
 def update_status(company, status, path=JOURNAL_PATH, title=None, location=None, dry_run=False):
     """Update job status and set Last Updated timestamp. Archives PDFs for Rejected/Closed.
     
@@ -749,6 +898,10 @@ def main():
     parser.add_argument("--url", help="Job URL substring to match when removing")
     parser.add_argument("--remove-all-medlow", action="store_true", help="Remove all Medium/Low priority, Not Applied jobs")
     parser.add_argument("--remove-stale-not-applied", type=int, metavar="DAYS", help="Remove Not Applied jobs whose Date Found is older than DAYS (with --remove); other statuses are preserved")
+    parser.add_argument("--dedupe", action="store_true", help="Report rows sharing a LinkedIn numeric job id (no writes)")
+    parser.add_argument("--apply", action="store_true", help="With --dedupe: remove duplicate rows, keeping the best row per job id (timestamped backup first)")
+    parser.add_argument("--show", action="store_true", help="Print matching rows (no writes); filter with --company/--title/--location/--job-id/--url")
+    parser.add_argument("--job-id", help="Exact Job ID filter for --show")
     parser.add_argument("--set-status", help="Set job status (Applied/Interview/Rejected/Closed/Withdrawn); match via --company/--title/--location")
     parser.add_argument("--dry-run", action="store_true", help="With --set-status: report matching rows (MATCHES N [rows]) without writing")
     parser.add_argument("--location", help="Location filter to scope status updates (case-insensitive city substring)")
@@ -774,6 +927,11 @@ def main():
                 print(f"  - {r}")
         else:
             print("No matching jobs found to remove.")
+    elif args.show:
+        show_jobs(path, company=args.company, title=args.title, location=args.location,
+                  job_id=args.job_id, url=args.url)
+    elif args.dedupe:
+        dedupe_jobs(path, apply=args.apply)
     elif args.set_status:
         if not args.company:
             print("ERROR: --company is required with --set-status")

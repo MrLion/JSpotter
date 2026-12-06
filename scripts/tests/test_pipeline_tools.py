@@ -1,0 +1,224 @@
+#!/usr/bin/env python3
+"""Regression tests for the standardized pipeline tooling.
+
+Run:
+  python3 -m unittest discover -s scripts/tests -v
+"""
+
+import contextlib
+import io
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from openpyxl import Workbook, load_workbook
+
+SCRIPTS_DIR = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(SCRIPTS_DIR))
+
+import journal  # noqa: E402
+import validate_tailoring as vt  # noqa: E402
+import verify_review as vr  # noqa: E402
+
+
+class DedupeTests(unittest.TestCase):
+    def _make_journal(self, path, rows):
+        wb = Workbook()
+        ws = wb.active
+        self.assertIsNotNone(ws)
+        ws.title = 'Jobs'
+        for idx, (_, label, _) in enumerate(journal.JOBS_COLUMNS, 1):
+            ws.cell(1, idx, label)
+        for row_idx, values in enumerate(rows, 2):
+            for key, value in values.items():
+                ws.cell(row_idx, journal.JOBS_COL_INDEX[key], value)
+        wb.save(path)
+
+    def test_report_only_then_apply(self):
+        rows = [
+            {'company': 'Acme', 'title': 'PM A',
+             'job_id': 'pm-a-at-acme-4482733783',
+             'url': 'https://www.linkedin.com/jobs/view/pm-a-at-acme-4482733783',
+             'match_score': 80, 'status': 'Not Applied'},
+            {'company': 'Acme', 'title': 'PM B',
+             'job_id': 'other-slug-at-acme-4482733783',
+             'url': 'https://www.linkedin.com/jobs/view/other-slug-at-acme-4482733783',
+             'match_score': None, 'status': 'Not Applied'},
+            {'company': 'Acme', 'title': 'Different Role',
+             'job_id': 'different-role-at-acme-4499999999',
+             'url': 'https://www.linkedin.com/jobs/view/different-role-at-acme-4499999999',
+             'match_score': 70, 'status': 'Not Applied'},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'journal.xlsx'
+            self._make_journal(path, rows)
+            with contextlib.redirect_stdout(io.StringIO()):
+                plan = journal.dedupe_jobs(path, apply=False)
+            self.assertEqual(len(plan), 1)
+            numeric_id, keeper, removals = plan[0]
+            self.assertEqual(numeric_id, '4482733783')
+            self.assertEqual((keeper['row'], [r['row'] for r in removals]), (2, [3]))
+            self.assertEqual(load_workbook(path)['Jobs'].max_row, 4)  # report wrote nothing
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                journal.dedupe_jobs(path, apply=True)
+            wb = load_workbook(path)
+            ws = wb['Jobs']
+            self.assertEqual(ws.max_row, 3)
+            ids = [ws.cell(r, journal.JOBS_COL_INDEX['job_id']).value for r in (2, 3)]
+            self.assertIn('different-role-at-acme-4499999999', ids)
+            self.assertEqual(len(list(Path(tmp).glob('journal_backup_*.xlsx'))), 1)
+
+    def test_history_outranks_score_for_keeper(self):
+        rows = [
+            {'company': 'Acme', 'title': 'PM A', 'job_id': 'a-4482733783',
+             'match_score': 90, 'status': 'Not Applied'},
+            {'company': 'Acme', 'title': 'PM A alt', 'job_id': 'b-4482733783',
+             'match_score': None, 'status': 'Applied'},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'journal.xlsx'
+            self._make_journal(path, rows)
+            with contextlib.redirect_stdout(io.StringIO()):
+                plan = journal.dedupe_jobs(path, apply=False)
+            self.assertEqual(plan[0][1]['row'], 3)
+
+    def test_no_numeric_id_is_not_a_duplicate(self):
+        rows = [
+            {'company': 'Acme', 'title': 'PM A', 'job_id': 'no-id-a', 'match_score': 80},
+            {'company': 'Acme', 'title': 'PM B', 'job_id': 'no-id-b', 'match_score': 70},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'journal.xlsx'
+            self._make_journal(path, rows)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(journal.dedupe_jobs(path, apply=False), [])
+
+    def test_show_jobs_reads_without_writing(self):
+        rows = [
+            {'company': 'Acme', 'title': 'PM A', 'location': 'Boston, MA',
+             'job_id': 'pm-a-4482733783', 'match_score': 80, 'ats_score': 90,
+             'status': 'Not Applied'},
+            {'company': 'Other', 'title': 'PM B', 'job_id': 'pm-b-4499999999',
+             'match_score': 60, 'status': 'Not Applied'},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'journal.xlsx'
+            self._make_journal(path, rows)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                count = journal.show_jobs(path, company='Acme', job_id='pm-a-4482733783')
+            self.assertEqual(count, 1)
+            self.assertIn('PM A', buf.getvalue())
+            self.assertNotIn('PM B', buf.getvalue())
+            self.assertEqual(load_workbook(path)['Jobs'].max_row, 3)
+
+
+class VerbatimValidatorTests(unittest.TestCase):
+    MASTER_BULLET = (
+        'Led a cross-functional delivery team of engineers and designers to ship a '
+        'platform used by customers across multiple international markets')
+
+    def setUp(self):
+        self._saved = vt.MASTER_BULLETS
+        vt.MASTER_BULLETS = {vt._normalize_bullet(self.MASTER_BULLET)}
+
+    def tearDown(self):
+        vt.MASTER_BULLETS = self._saved
+
+    def _entry(self, bullet, header='Product Manager — EPAM Systems (Sep 2020–May 2026)'):
+        return {
+            'url': 'https://example.test/job/1',
+            'company': 'Acme',
+            'title': 'Product Manager',
+            'tailored_summary': 'One sentence summary.',
+            'tailored_strengths': ['Product Strategy'],
+            'tailored_highlights': [{'header': header, 'bullets': [bullet]}],
+            'ats_keywords_injected': ['product strategy'],
+            'highlights_changed_summary': 'test',
+            'cover_letter': 'Dear Hiring Manager,\n\nFirst paragraph.\n\nSecond paragraph.\n\nSincerely,',
+        }
+
+    def test_master_bullet_passes(self):
+        errors = vt.validate_entry(self._entry(self.MASTER_BULLET), 0)
+        self.assertFalse(any('not verbatim' in e for e in errors), errors)
+
+    def test_rewritten_bullet_is_rejected(self):
+        errors = vt.validate_entry(
+            self._entry('A rewritten bullet that is not the canonical master text ' + 'word ' * 30), 0)
+        self.assertTrue(any('not verbatim' in e for e in errors), errors)
+
+    def test_education_bullet_is_exempt(self):
+        errors = vt.validate_entry(
+            self._entry('Master of Science in Information Technology, Clark University',
+                        header='Master of Science — Clark University (Jun 2019–Aug 2020)'), 0)
+        self.assertFalse(any('not verbatim' in e for e in errors), errors)
+
+
+class VerifyReviewTests(unittest.TestCase):
+    def _valid(self):
+        return {
+            'company': 'Acme', 'title': 'Product Manager',
+            'hr_score': 80, 'hm_score': 70, 'combined_score': 75.0,
+            'threshold': 70, 'status': 'PASS',
+            'hr_notes': 'HR note.', 'hm_notes': 'HM note.',
+            'regenerate_feedback': '', 'status_note': '',
+        }
+
+    def test_valid_review(self):
+        self.assertEqual(vr.verify_review(self._valid()), [])
+
+    def test_list_notes_are_rejected(self):
+        data = self._valid()
+        data['hr_notes'] = ['a', 'b']
+        self.assertTrue(any('single string' in e for e in vr.verify_review(data)))
+
+    def test_combined_arithmetic_is_checked(self):
+        data = self._valid()
+        data['combined_score'] = 88
+        self.assertTrue(any('combined_score' in e for e in vr.verify_review(data)))
+
+    def test_status_must_match_threshold(self):
+        data = self._valid()
+        data['status'] = 'FAIL'
+        self.assertTrue(any('contradicts' in e for e in vr.verify_review(data)))
+
+    def test_breakdown_must_sum_to_score(self):
+        data = self._valid()
+        data['hr_breakdown'] = {'experience_bar': '16/20'}
+        self.assertTrue(any('hr_breakdown' in e for e in vr.verify_review(data)))
+
+    def test_dict_breakdown_scores_are_summed(self):
+        data = self._valid()
+        data['hr_breakdown'] = {
+            'experience_bar': {'score': 40, 'max': 50, 'note': 'x'},
+            'summary_scanability': {'score': 40, 'max': 50, 'note': 'y'},
+        }
+        self.assertEqual(vr.verify_review(data), [])
+
+    def test_resolve_review_from_packet(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            reviews = tmp / 'reviews'
+            reviews.mkdir()
+            tailored = tmp / 'tailored'
+            tailored.mkdir()
+            old_reviews, old_tailored = vr.REVIEWS_DIR, vr.TAILORED_DIR
+            vr.REVIEWS_DIR, vr.TAILORED_DIR = reviews, tailored
+            try:
+                packet = {'company': 'Acme Corp', 'title': 'Senior PM | AI'}
+                packet_path = tmp / 'packet.json'
+                packet_path.write_text(json.dumps(packet))
+                review_path = reviews / 'Acme Corp_Senior PM  AI_review.json'
+                review_path.write_text(json.dumps(self._valid()))
+                resolved, errors = vr.resolve_review_path(packet_path)
+                self.assertEqual(errors, [])
+                self.assertEqual(resolved, review_path)
+            finally:
+                vr.REVIEWS_DIR, vr.TAILORED_DIR = old_reviews, old_tailored
+
+
+if __name__ == '__main__':
+    unittest.main()

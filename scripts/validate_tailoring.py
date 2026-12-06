@@ -14,6 +14,8 @@ Checks:
 9. Uses preferred name, not full legal name
 10. Cover letter has 3-4 body paragraphs
 11. All required fields present
+12. Every non-education bullet is verbatim from resume/MASTER_PROFILE.md
+    (skipped only when that file does not exist, e.g. a template checkout)
 
 Usage:
   python3 validate_tailoring.py output/tailoring_results.json
@@ -52,6 +54,34 @@ CLIENT_PREFIX_RE = re.compile(_client_prefix_pattern, re.I)
 
 REQUIRED_FIELDS = ['url', 'company', 'title', 'tailored_summary', 'tailored_strengths',
                    'tailored_highlights', 'ats_keywords_injected', 'highlights_changed_summary', 'cover_letter']
+
+
+def _normalize_bullet(text):
+    """Whitespace/typographic normalization for verbatim master-profile comparison."""
+    for src, dst in (('’', "'"), ('‘', "'"), ('“', '"'), ('”', '"'),
+                     ('–', '-'), ('—', '-'), ('−', '-')):
+        text = text.replace(src, dst)
+    return ' '.join(text.split()).strip()
+
+
+def _load_master_bullets():
+    """Bullet strings from the canonical master profile, normalized for comparison.
+
+    Returns an empty set when resume/MASTER_PROFILE.md is absent so template
+    checkouts can still run the other checks.
+    """
+    master_path = BASE_DIR / 'resume' / 'MASTER_PROFILE.md'
+    if not master_path.exists():
+        return set()
+    bullets = set()
+    for line in master_path.read_text(encoding='utf-8').splitlines():
+        stripped = line.strip()
+        if stripped.startswith('- ') and len(stripped) > 40:
+            bullets.add(_normalize_bullet(stripped[2:]))
+    return bullets
+
+
+MASTER_BULLETS = _load_master_bullets()
 
 
 def validate_entry(entry, idx):
@@ -204,6 +234,20 @@ def validate_entry(entry, idx):
                 errors.append(f'{company}: bullet exceeds 35 words ({word_count}) — "{b[:40]}..."')
             elif word_count < 25 and not is_edu:
                 errors.append(f'{company}: bullet under 25 words ({word_count}) — "{b[:40]}..."')
+
+    # 6b. Verbatim-bullet audit — every non-education bullet must appear in the
+    #     canonical master profile (whitespace/typographic normalized). The
+    #     tailor selects and reorders; it never rewrites. Skipped only when
+    #     MASTER_PROFILE.md is absent (template checkout).
+    if MASTER_BULLETS:
+        for h in highlights:
+            header_l = (h.get('header', '') or '').lower()
+            if any(k in header_l for k in EDU_HEADER):
+                continue
+            for b in h.get('bullets', []):
+                if _normalize_bullet(b) not in MASTER_BULLETS:
+                    errors.append(
+                        f'{company}: bullet not verbatim from MASTER_PROFILE — "{b[:60]}..."')
     
     # 7. Strength labels ≤ 4 words
     for s in entry.get('tailored_strengths', []):
