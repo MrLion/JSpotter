@@ -262,7 +262,10 @@ def _load_adzuna_salaries():
         return {}
 
 
-def add_jobs(jobs_data, path=JOURNAL_PATH):
+PRIORITY_RANK = {"Low": 0, "Medium": 1, "High": 2}
+
+
+def add_jobs(jobs_data, path=JOURNAL_PATH, require_scored=False, min_priority=None):
     """Add jobs to the Jobs sheet. Skips duplicates by App URL, then URL, then company+title+location."""
     if not path.exists():
         init_journal(path)
@@ -307,6 +310,8 @@ def add_jobs(jobs_data, path=JOURNAL_PATH):
 
     added = 0
     skipped = 0
+    held_back = 0
+    below_priority = 0
     date_str = datetime.now().strftime("%Y-%m-%d")
 
     # Real (non-predicted) Adzuna salaries for Salary Estimate autofill
@@ -352,6 +357,18 @@ def add_jobs(jobs_data, path=JOURNAL_PATH):
                 skipped += 1
                 continue
 
+        # Score-first gate: a posting with no Match score was never judged, so
+        # keep it out of the journal instead of storing a placeholder.
+        if require_scored and job.get("match_score") in (None, ""):
+            held_back += 1
+            continue
+
+        # Priority floor: Low-fit roles (and gate-rejected ones, which score Low)
+        # stay out of the journal entirely.
+        if min_priority and PRIORITY_RANK.get(str(job.get("priority") or ""), -1) < PRIORITY_RANK[min_priority]:
+            below_priority += 1
+            continue
+
         # Map job data to columns
         row_data = {}
         for key, label, width in JOBS_COLUMNS:
@@ -359,16 +376,11 @@ def add_jobs(jobs_data, path=JOURNAL_PATH):
                 row_data[key] = date_str
             elif key == "job_id":
                 row_data[key] = job_id
-            elif key == "match_score":
-                row_data[key] = ""  # to be filled by scoring
-            elif key == "ats_score":
-                row_data[key] = ""
-            elif key == "missing_skills":
-                row_data[key] = ""
-            elif key == "fit_notes":
-                row_data[key] = ""
-            elif key == "priority":
-                row_data[key] = ""
+            elif key in ("match_score", "ats_score", "missing_skills", "fit_notes", "priority"):
+                # Scores are computed before journaling (run_scoring.py
+                # --pre-score); blank only when the record really has none.
+                val = job.get(key)
+                row_data[key] = "" if val is None else val
             elif key == "salary_estimate":
                 # Autofill from Adzuna real salaries; job JSON may override
                 row_data[key] = salary_by_url.get(url, "") or job.get("salary_estimate", "")
@@ -422,7 +434,12 @@ def add_jobs(jobs_data, path=JOURNAL_PATH):
             print(f"  {e}")
     
     wb.save(str(path))
-    print(f"Added {added} jobs, skipped {skipped} duplicates")
+    msg = f"Added {added} jobs, skipped {skipped} duplicates"
+    if held_back:
+        msg += f", held back {held_back} unscored (no Match score)"
+    if below_priority:
+        msg += f", dropped {below_priority} below {min_priority}"
+    print(msg)
     return added, skipped
 
 
@@ -896,6 +913,10 @@ def main():
     parser = argparse.ArgumentParser(description="Job Journal — Excel tracking")
     parser.add_argument("--init", action="store_true", help="Create a new journal")
     parser.add_argument("--add", help="Add jobs from JSON file")
+    parser.add_argument("--scored-only", action="store_true",
+                        help="With --add: only journal jobs that already have a Match score")
+    parser.add_argument("--min-priority", choices=["Low", "Medium", "High"],
+                        help="With --add: drop jobs below this Priority (Low/Medium/High)")
     parser.add_argument("--remove", action="store_true", help="Remove jobs matching --company/--title/--url (or all Medium/Low Not-Applied with --remove-all-medlow, or Not-Applied rows older than N days with --remove-stale-not-applied N)")
     parser.add_argument("--company", help="Company name to match when removing")
     parser.add_argument("--title", help="Title filter when removing")
@@ -920,7 +941,8 @@ def main():
     elif args.add:
         with open(args.add) as f:
             jobs = json.load(f)
-        add_jobs(jobs, path)
+        add_jobs(jobs, path, require_scored=args.scored_only,
+                 min_priority=args.min_priority)
     elif args.remove or args.remove_all_medlow:
         removed = remove_jobs(company=args.company, title=args.title, url=args.url, path=path,
                               all_medlow=args.remove_all_medlow,

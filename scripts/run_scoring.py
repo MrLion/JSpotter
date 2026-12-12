@@ -108,9 +108,208 @@ def fetch_job_description(url, timeout=20):
             if len(text) > 50:
                 return text
 
-        return None
+        # Fallback: LinkedIn guest API. Some postings (e.g. Amazon) render no
+        # description to a signed-out curl, but the guest endpoint still serves
+        # the body. Without this the job lands in the journal as an unscored 0/0
+        # row that reads like a real score of zero.
+        return fetch_linkedin_guest(url, timeout)
     except Exception:
         return None
+
+
+LINKEDIN_GUEST_API = "https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/{}"
+
+
+def _clean_html_block(fragment):
+    """Flatten an HTML fragment, keeping block boundaries as newlines."""
+    text = re.sub(r'</(?:p|div|li|ul|ol|h[1-6]|section|article)\s*>', '\n', fragment, flags=re.I)
+    text = re.sub(r'<br\s*/?>', '\n', text, flags=re.I)
+    text = re.sub(r'<[^>]+>', ' ', text)
+    text = '\n'.join(re.sub(r'\s+', ' ', line).strip() for line in text.split('\n'))
+    text = re.sub(r'\n{2,}', '\n', text).strip()
+    return text.replace('&amp;', '&').replace('&lt;', '<').replace('&gt;', '>')
+
+
+def fetch_linkedin_guest(url, timeout=20):
+    """Fetch a LinkedIn job body from the guest API by job id. Returns None for
+    non-LinkedIn URLs or when the endpoint yields nothing usable."""
+    if 'linkedin.com' not in url:
+        return None
+    match = (re.search(r'-(\d{6,})(?:[/?#]|$)', url)
+             or re.search(r'[?&](?:currentJobId|jobId)=(\d{6,})', url))
+    if not match:
+        return None
+    job_id = match.group(1)
+    # 429s are common when several fetches land together, so back off and retry
+    # instead of leaving the job unscored.
+    for attempt in range(3):
+        try:
+            result = subprocess.run(
+                ["curl", "-s", "-L", "--max-time", str(timeout),
+                 "-w", "\nHTTP:%{http_code}",
+                 "-H", f"User-Agent: {HEADERS['User-Agent']}",
+                 "-H", f"Accept: {HEADERS['Accept']}",
+                 "-H", f"Accept-Language: {HEADERS['Accept-Language']}",
+                 LINKEDIN_GUEST_API.format(job_id)],
+                capture_output=True, text=True, timeout=timeout + 5
+            )
+            raw = result.stdout or ""
+            status = raw.rsplit("HTTP:", 1)[-1].strip() if "HTTP:" in raw else ""
+            html = raw.rsplit("\nHTTP:", 1)[0]
+            if status == "429" or len(html) < 1000:
+                time.sleep(5 * (attempt + 1))
+                continue
+            block = re.search(
+                r'<div class="show-more-less-html__markup[^"]*"[^>]*>(.*?)</div>',
+                html, re.DOTALL
+            )
+            if block:
+                text = _clean_html_block(block.group(1))
+                if len(text) > 50:
+                    return text
+            time.sleep(2)
+        except Exception:
+            time.sleep(2)
+    return None
+
+
+
+def score_record(job, desc, profile, cfg=None):
+    """Score one posting from its description, before it is journaled.
+
+    Returns a dict of journal fields, or {"unscored": reason} when the posting
+    cannot be judged — callers must not journal an unscored record.
+    """
+    cfg = cfg or {}
+    high = cfg.get("scoring", {}).get("priority_thresholds", {}).get("high", 80)
+    med = cfg.get("scoring", {}).get("priority_thresholds", {}).get("medium", 65)
+
+    if not desc or len(desc) < 50:
+        return {"unscored": "description unavailable (page and guest API both empty)"}
+
+    salary_text = str(job.get("salary_estimate") or "")
+    if not salary_text.strip():
+        parsed = extract_salary_range(desc, cfg.get("hard_constraints", {}).get("salary_sanity"))
+        if parsed:
+            salary_text = parsed
+
+    try:
+        skip, reasons = check_hard_constraints(
+            {"title": job.get("title", ""), "location": job.get("location", "")},
+            desc, salary_text, cfg)
+    except Exception:
+        skip, reasons = False, []
+
+    work_mode = parse_work_mode(desc)
+    if skip:
+        return {"match_score": 0, "ats_score": 0, "missing_skills": "",
+                "fit_notes": "SKIPPED — " + "; ".join(reasons), "priority": "Low",
+                "salary_estimate": salary_text, "work_mode": work_mode}
+
+    ats_score, _ = calculate_ats_score(desc, profile)
+    match_score, details = calculate_match_score(job, desc, profile)
+    priority = ("High" if match_score >= high else
+                "Medium" if match_score >= med else "Low")
+    missing = details.get("missing_domains", [])
+    notes = []
+    if details.get("matched_domains"):
+        notes.append("Strong: " + ", ".join(details["matched_domains"][:3]))
+    if missing:
+        notes.append("Gap: " + ", ".join(missing[:2]))
+    if not notes:
+        notes.append("General PM fit")
+    return {"match_score": int(match_score), "ats_score": int(ats_score),
+            "missing_skills": ", ".join(missing), "fit_notes": " | ".join(notes),
+            "priority": priority, "salary_estimate": salary_text, "work_mode": work_mode}
+
+
+def pre_score_file(path, hold_path=None):
+    """Score a search extract before journaling it (score-first ordering).
+
+    Scored records are written back into `path` so journal.py --add --scored-only
+    can store them with their scores. Records whose description cannot be
+    retrieved are removed from the extract and appended to
+    output/unscored_hold.json with the reason, never journaled as zeros.
+    """
+    cfg = {}
+    try:
+        with open(CONFIG_PATH) as f:
+            cfg = json.load(f)
+    except Exception:
+        cfg = {}
+    with open(path) as f:
+        jobs = json.load(f)
+    if isinstance(jobs, dict):
+        jobs = jobs.get("jobs", [])
+
+    desc_path = DESCS_DIR / "descriptions_cache.json"
+    descriptions = {}
+    if desc_path.exists():
+        try:
+            with open(desc_path) as f:
+                descriptions = json.load(f)
+        except Exception:
+            descriptions = {}
+
+    # Sources that ship the description inline (Adzuna) need no fetch at all.
+    inline = 0
+    for job in jobs:
+        own = (job.get("description") or "").strip()
+        if job.get("url") and len(own) > 50 and not descriptions.get(job["url"]):
+            descriptions[job["url"]] = own
+            inline += 1
+    if inline:
+        print(f"Using {inline} descriptions supplied by the search source")
+
+    to_fetch = [j for j in jobs if j.get("url") and j["url"] not in descriptions]
+    print(f"Pre-scoring {len(jobs)} jobs ({len(to_fetch)} need a description)...")
+    if to_fetch:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = {pool.submit(fetch_job_description, j["url"]): j for j in to_fetch}
+            for future in as_completed(futures):
+                job = futures[future]
+                try:
+                    fetched = future.result()
+                except Exception:
+                    fetched = None
+                if fetched:
+                    descriptions[job["url"]] = fetched
+        with open(desc_path, "w") as f:
+            json.dump(descriptions, f, indent=2)
+
+    with open(PROFILE_PATH) as f:
+        profile = f.read()
+
+    scored_jobs, held = [], []
+    for job in jobs:
+        desc = descriptions.get(job.get("url", ""), "")
+        result = score_record(job, desc, profile, cfg)
+        if result.get("unscored"):
+            held.append({**job, "reason": result["unscored"]})
+            continue
+        job.update(result)
+        scored_jobs.append(job)
+
+    with open(path, "w") as f:
+        json.dump(scored_jobs, f, indent=2)
+
+    hold = Path(hold_path) if hold_path else DESCS_DIR / "unscored_hold.json"
+    previous = []
+    if hold.exists():
+        try:
+            with open(hold) as f:
+                previous = json.load(f)
+        except Exception:
+            previous = []
+    seen = {str(item.get("url")) for item in previous}
+    previous.extend([h for h in held if str(h.get("url")) not in seen])
+    with open(hold, "w") as f:
+        json.dump(previous, f, indent=2)
+
+    print(f"Pre-scored {len(scored_jobs)} jobs; {len(held)} held back (no description → {hold})")
+    for h in held:
+        print(f"  HELD {str(h.get('company',''))[:20]:<20} {str(h.get('title',''))[:36]:<36} {h.get('url','')}")
+    return len(scored_jobs), len(held)
 
 
 def main():
@@ -197,6 +396,7 @@ def main():
     # Score each unscored job
     print(f"\nScoring {len(unscored)} jobs...")
     scored = 0
+    unscored_failed = []  # rows with no retrievable description
 
     # Priority thresholds — read from config once
     try:
@@ -245,12 +445,19 @@ def main():
             continue
 
         if not desc or len(desc) < 50:
-            # Can't score without description
-            ws.cell(row=row_idx, column=COL["match_score"], value=0)
-            ws.cell(row=row_idx, column=COL["ats_score"], value=0)
+            # No description from any path: leave Match/ATS empty so the next
+            # run retries the row, and record why — a 0/0 row reads like a
+            # genuine score of zero and silently drops the job.
+            ws.cell(row=row_idx, column=COL["fit_notes"]).value = (
+                "UNSCORED — job description unavailable (page and guest API both empty); "
+                "re-run scoring or paste the JD"
+            )
             ws.cell(row=row_idx, column=COL["priority"], value="Low")
             ws.cell(row=row_idx, column=COL["priority"]).fill = PRIORITY_COLORS["Low"]
-            ws.cell(row=row_idx, column=COL["fit_notes"], value="No description available")
+            if not ws.cell(row=row_idx, column=COL["status"]).value:
+                ws.cell(row=row_idx, column=COL["status"], value="Not Applied")
+            unscored_failed.append(job)
+            print(f"  WARN {job['company'][:20]:<20} description unavailable — left unscored for retry: {job['url']}")
             continue
 
         # Calculate all scores
@@ -354,10 +561,21 @@ def main():
 
     print(f"\nNew jobs priority: High={priorities['High']} Medium={priorities['Medium']} Low={priorities['Low']}")
 
+    if unscored_failed:
+        print(f"\n{len(unscored_failed)} job(s) left UNSCORED — no description from page or guest API:")
+        for job in unscored_failed:
+            print(f"  - {job['company']} — {job['title']} ({job['url']})")
+        print("  Match/ATS left empty so the next run retries them.")
+
 
 if __name__ == "__main__":
     # --jd <job_id|URL>: print the JD text exactly as the scorer sees it,
     # via the same guest-API fetch used for scoring (verify-before-score).
+    # --pre-score <extract.json>: score BEFORE journaling; unscoreable records
+    # are held back instead of being written as zeros.
+    if len(sys.argv) > 2 and sys.argv[1] == "--pre-score":
+        pre_score_file(sys.argv[2])
+        sys.exit(0)
     if len(sys.argv) > 2 and sys.argv[1] == "--jd":
         target = sys.argv[2].strip()
         url = target if "/" in target else \

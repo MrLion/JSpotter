@@ -56,13 +56,30 @@ def _clean(s):
 
 
 def _curl(url):
-    r = subprocess.run(
-        ["curl", "-s", "--max-time", "40", "-A", UA,
-         "-H", "Accept-Language: en-US,en;q=0.9",
-         "-H", "Accept: text/html,application/xhtml+xml",
-         url],
-        capture_output=True, text=True)
-    return r.stdout or ""
+    """Returns (http_code, body). Retries with backoff on 999/empty/5xx (LinkedIn throttling)."""
+    for attempt in range(4):
+        r = subprocess.run(
+            ["curl", "-s", "-o", "/dev/stdout", "-w", "\nHTTP_CODE:%{http_code}",
+             "--max-time", "40", "-A", UA,
+             "-H", "Accept-Language: en-US,en;q=0.9",
+             "-H", "Accept: text/html,application/xhtml+xml",
+             url],
+            capture_output=True, text=True)
+        out = r.stdout or ""
+        marker = "\nHTTP_CODE:"
+        if marker in out:
+            body, code_s = out.rsplit(marker, 1)
+            try:
+                code = int(code_s.strip())
+            except ValueError:
+                code = 0
+        else:
+            code, body = 0, out
+        if code == 200 and len(body) > 2000:
+            return code, body
+        print(f"    [warn] attempt {attempt+1}: http={code} bytes={len(body)}", flush=True)
+        time.sleep(3 + 3 * attempt)
+    return code, body
 
 
 def _parse_cards(page_html):
@@ -90,7 +107,10 @@ def fetch_jobs_from_guest_api(keywords, location, max_start=250):
     loc = quote(location)
     all_jobs, seen = [], set()
     for start in range(0, max_start + 1, 25):
-        htmltxt = _curl(GUEST_API.format(keywords=kw, location=loc, start=start))
+        code, htmltxt = _curl(GUEST_API.format(keywords=kw, location=loc, start=start))
+        if code != 200:
+            print(f"    [warn] start={start}: giving up after retries (http={code})", flush=True)
+            break
         cards = _parse_cards(htmltxt)
         for c in cards:
             if c["url"] not in seen:
@@ -189,6 +209,46 @@ def save_raw_json(jobs, date_str):
     return filename
 
 
+STATUS_PATH = OUTPUT_DIR / "search_status.json"
+
+
+def write_status(ok, reason="", raw=0, kept=0, source="linkedin"):
+    """Record the outcome of a search so the daily runner can react to a
+    failed run instead of silently journaling an empty result."""
+    payload = {"ok": bool(ok), "reason": reason, "raw": raw, "kept": kept,
+               "source": source, "at": datetime.now().isoformat(timespec="seconds")}
+    with open(STATUS_PATH, "w") as f:
+        json.dump(payload, f, indent=2)
+
+
+def run_adzuna_fallback():
+    """Secondary source: Adzuna REST API (no browser). Returns job records in
+    the same shape as the LinkedIn cards, or [] when it also comes up empty."""
+    script = Path(__file__).parent / "search_adzuna.py"
+    extract = OUTPUT_DIR / "adzuna_extract.json"
+    if extract.exists():
+        extract.unlink()  # never read a stale file and call it fresh
+    print("  [fallback] running Adzuna search...", flush=True)
+    result = subprocess.run([sys.executable, str(script)], capture_output=True, text=True)
+    for line in (result.stdout or "").strip().splitlines()[-4:]:
+        print(f"  [adzuna] {line}")
+    if result.returncode != 0:
+        err = (result.stderr or "").strip().splitlines()
+        print(f"  [fallback] Adzuna failed (exit {result.returncode}): {err[-1] if err else 'no stderr'}")
+        return []
+    if not extract.exists():
+        print("  [fallback] Adzuna produced no extract file")
+        return []
+    try:
+        with open(extract) as f:
+            jobs = json.load(f)
+    except Exception as exc:
+        print(f"  [fallback] could not read Adzuna extract: {exc}")
+        return []
+    print(f"  [fallback] Adzuna returned {len(jobs)} jobs")
+    return jobs
+
+
 def main():
     config = load_config()
 
@@ -214,13 +274,42 @@ def main():
         for job in fetch_jobs_from_guest_api(args.keywords, location_str):
             job["search_mode"] = search_mode
             jobs.append(job)
-    print(f"Fetched {len(jobs)} raw jobs")
+    raw_total = len(jobs)
+    print(f"Fetched {raw_total} raw jobs")
+
+    source = "linkedin"
+    # LinkedIn returns nothing when it throttles or changes its card markup.
+    # Fall back to Adzuna rather than writing an empty extract that the rest of
+    # the pipeline would treat as "no new roles today".
+    if raw_total == 0:
+        print("[error] LinkedIn search returned no job cards — switching to fallback source", flush=True)
+        fallback_jobs = run_adzuna_fallback()
+        for job in fallback_jobs:
+            job.setdefault("search_mode", "usa")
+        jobs = fallback_jobs
+        source = "adzuna"
 
     # Process extracted jobs
     jobs = dedupe_jobs(jobs)
     jobs = filter_by_keywords(jobs, args.keywords, config)
-    
-    print(f"After dedup + filter: {len(jobs)} jobs")
+
+    # A fallback source returns far more than a LinkedIn page sweep; cap it so
+    # downstream pre-scoring does not fetch hundreds of descriptions in one run.
+    if source == "adzuna":
+        cap = int(config.get("search", {}).get("max_results_per_search", 70) or 70)
+        if len(jobs) > cap:
+            print(f"  [fallback] capping {len(jobs)} fallback jobs to {cap}")
+            jobs = jobs[:cap]
+
+    print(f"After dedup + filter: {len(jobs)} jobs (source: {source})")
+
+    if not jobs:
+        reason = (f"search failed: LinkedIn returned {raw_total} cards and the "
+                  f"{source} fallback produced nothing usable")
+        print(f"SEARCH FAILED — {reason}")
+        print("Keeping the previous extract in place; nothing was journaled.")
+        write_status(False, reason, raw_total, 0, source)
+        sys.exit(1)
     
     csv_path = save_csv(jobs, date_str)
     md_path = save_markdown(jobs, date_str)
@@ -235,6 +324,7 @@ def main():
     print(f"  MD:   {md_path}")
     print(f"  JSON: {json_path}")
     print(f"  EXTRACT: {OUTPUT_DIR / 'linkedin_extract.json'}")
+    write_status(True, "", raw_total, len(jobs), source)
 
 
 if __name__ == "__main__":
