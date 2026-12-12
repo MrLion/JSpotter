@@ -167,6 +167,39 @@ class AdzunaJobIdTests(unittest.TestCase):
             self.assertEqual((added, skipped), (0, 1))
             self.assertEqual(load_workbook(path)['Jobs'].max_row, 2)
 
+    def test_manifest_tracks_only_rows_added_by_this_call(self):
+        first = {
+            'title': 'Product Manager, AI',
+            'company': 'First Co',
+            'location': 'Boston, MA',
+            'url': 'https://www.adzuna.com/details/1111111111?utm_source=first',
+            'job_id': '1111111111',
+            'match_score': 80,
+        }
+        second = {
+            'title': 'Senior Product Manager, AI',
+            'company': 'Second Co',
+            'location': 'Remote',
+            'url': 'https://www.adzuna.com/details/2222222222?utm_source=second',
+            'job_id': '2222222222',
+            'match_score': 85,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'journal.xlsx'
+            manifest = Path(tmp) / 'last_add.json'
+            self._make_journal(path)
+            with contextlib.redirect_stdout(io.StringIO()):
+                journal.add_jobs([first], path, manifest_path=manifest)
+            data = json.loads(manifest.read_text())
+            self.assertEqual(data['count'], 1)
+            self.assertEqual(data['added'][0]['job_id'], '1111111111')
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                journal.add_jobs([first, second], path, manifest_path=manifest)
+            data = json.loads(manifest.read_text())
+            self.assertEqual(data['count'], 1)
+            self.assertEqual([r['job_id'] for r in data['added']], ['2222222222'])
+
 
 class SearchJobsZeroResultTests(unittest.TestCase):
     @mock.patch("search_jobs.run_linkedin")

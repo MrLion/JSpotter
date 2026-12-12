@@ -265,7 +265,8 @@ def _load_adzuna_salaries():
 PRIORITY_RANK = {"Low": 0, "Medium": 1, "High": 2}
 
 
-def add_jobs(jobs_data, path=JOURNAL_PATH, require_scored=False, min_priority=None):
+def add_jobs(jobs_data, path=JOURNAL_PATH, require_scored=False, min_priority=None,
+             manifest_path=None):
     """Add jobs to the Jobs sheet. Skips duplicates by App URL, then URL, then company+title+location."""
     if not path.exists():
         init_journal(path)
@@ -312,6 +313,7 @@ def add_jobs(jobs_data, path=JOURNAL_PATH, require_scored=False, min_priority=No
     skipped = 0
     held_back = 0
     below_priority = 0
+    added_records = []
     date_str = datetime.now().strftime("%Y-%m-%d")
 
     # Real (non-predicted) Adzuna salaries for Salary Estimate autofill
@@ -411,6 +413,18 @@ def add_jobs(jobs_data, path=JOURNAL_PATH, require_scored=False, min_priority=No
 
         next_row += 1
         added += 1
+        added_records.append({
+            "date_found": row_data.get("date_found", ""),
+            "company": row_data.get("company", ""),
+            "title": row_data.get("title", ""),
+            "location": row_data.get("location", ""),
+            "url": row_data.get("url", ""),
+            "job_id": row_data.get("job_id", ""),
+            "match_score": row_data.get("match_score", ""),
+            "ats_score": row_data.get("ats_score", ""),
+            "priority": row_data.get("priority", ""),
+            "status": row_data.get("status", "Not Applied"),
+        })
         existing_urls.add(url)
         if job_id:
             existing_job_ids.add(job_id)
@@ -434,6 +448,20 @@ def add_jobs(jobs_data, path=JOURNAL_PATH, require_scored=False, min_priority=No
             print(f"  {e}")
     
     wb.save(str(path))
+    if manifest_path:
+        manifest = {
+            "generated_at": datetime.now().isoformat(timespec="seconds"),
+            "journal": str(path),
+            "count": added,
+            "skipped": skipped,
+            "held_back": held_back,
+            "below_priority": below_priority,
+            "added": added_records,
+        }
+        manifest_path = Path(manifest_path)
+        manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(manifest_path, "w") as f:
+            json.dump(manifest, f, indent=2)
     msg = f"Added {added} jobs, skipped {skipped} duplicates"
     if held_back:
         msg += f", held back {held_back} unscored (no Match score)"
@@ -913,6 +941,9 @@ def main():
     parser = argparse.ArgumentParser(description="Job Journal — Excel tracking")
     parser.add_argument("--init", action="store_true", help="Create a new journal")
     parser.add_argument("--add", help="Add jobs from JSON file")
+    parser.add_argument("--added-manifest",
+                        default=str(BASE_DIR / "output" / "last_add.json"),
+                        help="With --add: write a run-specific manifest of added rows")
     parser.add_argument("--scored-only", action="store_true",
                         help="With --add: only journal jobs that already have a Match score")
     parser.add_argument("--min-priority", choices=["Low", "Medium", "High"],
@@ -942,7 +973,8 @@ def main():
         with open(args.add) as f:
             jobs = json.load(f)
         add_jobs(jobs, path, require_scored=args.scored_only,
-                 min_priority=args.min_priority)
+                 min_priority=args.min_priority,
+                 manifest_path=args.added_manifest)
     elif args.remove or args.remove_all_medlow:
         removed = remove_jobs(company=args.company, title=args.title, url=args.url, path=path,
                               all_medlow=args.remove_all_medlow,
