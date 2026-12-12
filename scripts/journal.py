@@ -329,10 +329,14 @@ def add_jobs(jobs_data, path=JOURNAL_PATH):
             skipped += 1
             continue
 
-        # Extract job ID from URL — only if it contains digits (real IDs have numbers)
-        job_id = ""
-        if url:
-            last_segment = url.rstrip("/").split("/")[-1]
+        # Prefer a source-provided stable ID. Otherwise derive it from the URL
+        # path only — tracking query strings must never become part of Job ID.
+        job_id = str(job.get("job_id") or "").strip()
+        if job_id:
+            job_id = job_id.split("?", 1)[0].split("#", 1)[0]
+        if not job_id and url:
+            clean_url = url.split("?", 1)[0].split("#", 1)[0]
+            last_segment = clean_url.rstrip("/").rsplit("/", 1)[-1]
             if last_segment and any(c.isdigit() for c in last_segment):
                 job_id = last_segment
 

@@ -73,6 +73,7 @@ def map_job(j, search_mode="adzuna"):
         "company": company,
         "location": location,
         "url": url,
+        "job_id": str(j.get("id") or ""),
         "search_mode": search_mode,
         "salary_min": j.get("salary_min"),
         "salary_max": j.get("salary_max"),

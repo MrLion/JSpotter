@@ -19,6 +19,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SCRIPTS_DIR))
 
 import journal  # noqa: E402
+import search_adzuna as adzuna  # noqa: E402
 import validate_tailoring as vt  # noqa: E402
 import verify_review as vr  # noqa: E402
 
@@ -114,6 +115,54 @@ class DedupeTests(unittest.TestCase):
             self.assertIn('PM A', buf.getvalue())
             self.assertNotIn('PM B', buf.getvalue())
             self.assertEqual(load_workbook(path)['Jobs'].max_row, 3)
+
+
+class AdzunaJobIdTests(unittest.TestCase):
+    def _make_journal(self, path):
+        journal.init_journal(path)
+
+    def test_mapper_uses_stable_adzuna_api_id(self):
+        mapped = adzuna.map_job({
+            'id': 5995319225,
+            'title': 'Product Manager (AI)',
+            'company': {'display_name': 'Acme'},
+            'location': {'display_name': 'Boston, MA'},
+            'redirect_url': 'https://www.adzuna.com/land/ad/5995319225?se=first&utm_medium=api',
+        })
+        self.assertEqual(mapped['job_id'], '5995319225')
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'journal.xlsx'
+            self._make_journal(path)
+            with contextlib.redirect_stdout(io.StringIO()):
+                journal.add_jobs([mapped], path)
+            ws = load_workbook(path)['Jobs']
+            self.assertEqual(ws.cell(2, journal.JOBS_COL_INDEX['job_id']).value, '5995319225')
+            mapped['url'] = 'https://www.adzuna.com/land/ad/5995319225?se=second&utm_medium=api'
+            with contextlib.redirect_stdout(io.StringIO()):
+                added, skipped = journal.add_jobs([mapped], path)
+            self.assertEqual((added, skipped), (0, 1))
+            self.assertEqual(load_workbook(path)['Jobs'].max_row, 2)
+
+    def test_url_fallback_strips_tracking_query(self):
+        job = {
+            'title': 'Product Manager, AI',
+            'company': 'Acme',
+            'location': 'Boston, MA',
+            'url': 'https://www.adzuna.com/details/6000658785?utm_medium=api&utm_source=test',
+            'match_score': 80,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'journal.xlsx'
+            self._make_journal(path)
+            with contextlib.redirect_stdout(io.StringIO()):
+                journal.add_jobs([job], path)
+            ws = load_workbook(path)['Jobs']
+            self.assertEqual(ws.cell(2, journal.JOBS_COL_INDEX['job_id']).value, '6000658785')
+            job['url'] = 'https://www.adzuna.com/details/6000658785?utm_medium=api&utm_source=other'
+            with contextlib.redirect_stdout(io.StringIO()):
+                added, skipped = journal.add_jobs([job], path)
+            self.assertEqual((added, skipped), (0, 1))
+            self.assertEqual(load_workbook(path)['Jobs'].max_row, 2)
 
 
 class VerbatimValidatorTests(unittest.TestCase):
