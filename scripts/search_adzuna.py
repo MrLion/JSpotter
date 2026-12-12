@@ -105,7 +105,15 @@ def fetch_jobs(keywords, location, config, max_days_old=MAX_DAYS_OLD):
         try:
             data = json.loads(out)
         except Exception as e:
-            print(f"  page {page}: parse error ({e}); stopping", flush=True)
+            if not all_jobs:
+                raise RuntimeError(f"Adzuna page {page} parse error: {e}") from e
+            print(f"  page {page}: parse error ({e}); stopping with partial results", flush=True)
+            break
+        if not isinstance(data, dict) or "results" not in data:
+            detail = (data.get("exception") or data.get("error") or "missing results") if isinstance(data, dict) else "non-object response"
+            if not all_jobs:
+                raise RuntimeError(f"Adzuna API error: {detail}")
+            print(f"  page {page}: API error ({detail}); stopping with partial results", flush=True)
             break
         if total_found is None:
             total_found = data.get("count", 0)
@@ -174,7 +182,11 @@ def main():
             location = locs[0].get("linkedin_filter", locs[0].get("name", ""))
 
     print("Fetching jobs from Adzuna API...")
-    jobs = fetch_jobs(args.keywords, location, config, max_days_old=args.max_days_old)
+    try:
+        jobs = fetch_jobs(args.keywords, location, config, max_days_old=args.max_days_old)
+    except Exception as exc:
+        print(f"ERROR: Adzuna fetch failed: {exc}")
+        sys.exit(1)
     print(f"Fetched {len(jobs)} raw jobs")
 
     jobs = dedupe_jobs(jobs)

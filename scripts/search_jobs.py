@@ -8,8 +8,8 @@ the canonical extract the rest of the pipeline reads:
     output/linkedin_extract.json   (name kept for compatibility)
     output/search_status.json      (ok / reason / raw / kept / source / at)
 
-Exit codes: 0 = jobs found, 1 = both sources empty (previous extract preserved,
-nothing journaled).
+Exit codes: 0 = search completed (with jobs or with a successful empty result),
+1 = both sources failed (previous extract preserved, nothing journaled).
 
 Usage:
   python3 scripts/search_jobs.py
@@ -27,7 +27,11 @@ CANONICAL_EXTRACT = "linkedin_extract.json"
 
 
 def run_adzuna():
-    """Primary source: Adzuna REST API via scripts/search_adzuna.py."""
+    """Primary source: Adzuna REST API via scripts/search_adzuna.py.
+
+    Returns (jobs, ok, error). An empty list with ok=True is a successful
+    search that found nothing; ok=False means the source itself failed.
+    """
     extract = li.OUTPUT_DIR / "adzuna_extract.json"
     if extract.exists():
         extract.unlink()  # never read a stale file and call it fresh
@@ -37,35 +41,102 @@ def run_adzuna():
         print(f"  [adzuna] {line}")
     if result.returncode != 0:
         err = (result.stderr or "").strip().splitlines()
-        print(f"  [adzuna] failed (exit {result.returncode}): {err[-1] if err else 'no stderr'}")
-        return []
+        out_lines = (result.stdout or "").strip().splitlines()
+        detail = err[-1] if err else (out_lines[-1] if out_lines else "no output")
+        print(f"  [adzuna] failed (exit {result.returncode}): {detail}")
+        return [], False, f"Adzuna exit {result.returncode}: {detail}"
     if not extract.exists():
         print("  [adzuna] produced no extract file")
-        return []
+        return [], False, "Adzuna produced no extract file"
     try:
         with open(extract) as f:
             jobs = json.load(f)
+        if not isinstance(jobs, list):
+            raise ValueError("extract is not a list")
     except Exception as exc:
         print(f"  [adzuna] could not read extract: {exc}")
-        return []
+        return [], False, f"Adzuna extract unreadable: {exc}"
     for job in jobs:
         job.setdefault("search_mode", "usa")
     print(f"  [adzuna] {len(jobs)} jobs")
-    return jobs
+    return jobs, True, ""
 
 
 def run_linkedin(config, keywords):
-    """Fallback source: LinkedIn guest API sweep, one pass per configured location."""
+    """Fallback source: LinkedIn guest API sweep, one pass per configured location.
+
+    Returns (jobs, ok, error). An empty list with ok=True is a successful
+    search that found nothing; ok=False means the source itself failed.
+    """
     jobs = []
-    for loc in config.get("search", {}).get("locations", []):
-        location = loc.get("linkedin_filter", loc.get("name", "United States"))
-        mode = "remote" if loc.get("remote_only") else str(loc.get("name", "usa")).lower()
-        print(f"  [linkedin] searching {location} (mode: {mode})", flush=True)
-        for job in li.fetch_jobs_from_guest_api(keywords, location):
-            job["search_mode"] = mode
-            jobs.append(job)
+    try:
+        for loc in config.get("search", {}).get("locations", []):
+            location = loc.get("linkedin_filter", loc.get("name", "United States"))
+            mode = "remote" if loc.get("remote_only") else str(loc.get("name", "usa")).lower()
+            print(f"  [linkedin] searching {location} (mode: {mode})", flush=True)
+            for job in li.fetch_jobs_from_guest_api(keywords, location, strict=True):
+                job["search_mode"] = mode
+                jobs.append(job)
+    except Exception as exc:
+        print(f"  [linkedin] failed: {exc}", flush=True)
+        return jobs, bool(jobs), str(exc)
     print(f"  [linkedin] {len(jobs)} jobs")
-    return jobs
+    return jobs, True, ""
+
+
+def resolve_sources(config, keywords):
+    """Run primary then fallback and classify the outcome.
+
+    Zero jobs from a source that worked is a successful empty search, not a
+    failure. The search fails only when both sources error.
+    """
+    adzuna_jobs, adzuna_ok, adzuna_error = run_adzuna()
+    if adzuna_ok and adzuna_jobs:
+        return {"jobs": adzuna_jobs, "source": "adzuna", "raw": len(adzuna_jobs),
+                "ok": True, "reason": ""}
+
+    linkedin_jobs, linkedin_ok, linkedin_error = run_linkedin(config, keywords)
+    if adzuna_jobs:
+        jobs, source = adzuna_jobs, "adzuna"
+    elif linkedin_jobs:
+        jobs, source = linkedin_jobs, "linkedin"
+    else:
+        jobs = []
+        source = ("adzuna+linkedin" if adzuna_ok and linkedin_ok else
+                  "adzuna" if adzuna_ok else
+                  "linkedin" if linkedin_ok else "none")
+
+    if jobs:
+        return {"jobs": jobs, "source": source, "raw": len(jobs),
+                "ok": True, "reason": ""}
+
+    if adzuna_ok or linkedin_ok:
+        reason = "no new jobs"
+        if not adzuna_ok:
+            reason += f" (Adzuna unavailable: {adzuna_error})"
+        if not linkedin_ok:
+            reason += f" (LinkedIn unavailable: {linkedin_error})"
+        return {"jobs": [], "source": source, "raw": 0,
+                "ok": True, "reason": reason}
+
+    reason = f"both sources failed: Adzuna: {adzuna_error}; LinkedIn: {linkedin_error}"
+    return {"jobs": [], "source": "none", "raw": 0, "ok": False, "reason": reason}
+
+
+def _write_empty_result(date_str, source, raw_total, reason):
+    """A successful search that produced nothing to journal."""
+    print(f"Search completed: {reason}; nothing to journal.")
+    csv_path = li.save_csv([], date_str)
+    md_path = li.save_markdown([], date_str)
+    json_path = li.save_raw_json([], date_str)
+    with open(li.OUTPUT_DIR / CANONICAL_EXTRACT, "w") as f:
+        json.dump([], f, indent=2)
+    print("Saved empty result:")
+    print(f"  CSV:  {csv_path}")
+    print(f"  MD:   {md_path}")
+    print(f"  JSON: {json_path}")
+    print(f"  EXTRACT: {li.OUTPUT_DIR / CANONICAL_EXTRACT}")
+    li.write_status(True, reason, raw_total, 0, source)
 
 
 def main():
@@ -78,15 +149,21 @@ def main():
     date_str = li.datetime.now().strftime("%Y-%m-%d")
 
     print("Primary source: Adzuna", flush=True)
-    jobs = run_adzuna()
-    source = "adzuna"
-    raw_total = len(jobs)
+    resolved = resolve_sources(config, keywords)
+    jobs = resolved["jobs"]
+    source = resolved["source"]
+    raw_total = resolved["raw"]
+
+    if not resolved["ok"]:
+        reason = resolved["reason"]
+        print(f"SEARCH FAILED — {reason}")
+        print("Keeping the previous extract in place; nothing was journaled.")
+        li.write_status(False, reason, raw_total, 0, source)
+        sys.exit(1)
 
     if not jobs:
-        print("[warn] Adzuna returned nothing — falling back to LinkedIn guest API", flush=True)
-        jobs = run_linkedin(config, keywords)
-        source = "linkedin"
-        raw_total = len(jobs)
+        _write_empty_result(date_str, source, raw_total, resolved["reason"] or "no new jobs")
+        return
 
     jobs = li.dedupe_jobs(jobs)
     jobs = li.filter_by_keywords(jobs, keywords, config)
@@ -113,11 +190,8 @@ def main():
     print(f"After dedup + filter + cap: {len(jobs)} jobs (source: {source})")
 
     if not jobs:
-        reason = f"no jobs: adzuna and linkedin both returned nothing usable (raw={raw_total})"
-        print(f"SEARCH FAILED — {reason}")
-        print("Keeping the previous extract in place; nothing was journaled.")
-        li.write_status(False, reason, raw_total, 0, source)
-        sys.exit(1)
+        _write_empty_result(date_str, source, raw_total, "no jobs matched filters")
+        return
 
     csv_path = li.save_csv(jobs, date_str)
     md_path = li.save_markdown(jobs, date_str)

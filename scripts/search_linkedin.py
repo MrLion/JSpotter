@@ -79,7 +79,8 @@ def _curl(url):
             return code, body
         print(f"    [warn] attempt {attempt+1}: http={code} bytes={len(body)}", flush=True)
         time.sleep(3 + 3 * attempt)
-    return code, body
+    # A 200 with a tiny body is a block/throttle page, not a valid empty result.
+    return (0 if code == 200 else code), body
 
 
 def _parse_cards(page_html):
@@ -100,8 +101,12 @@ def _parse_cards(page_html):
     return out
 
 
-def fetch_jobs_from_guest_api(keywords, location, max_start=250):
-    """Fetch job listings from LinkedIn's guest API via curl. No browser needed."""
+def fetch_jobs_from_guest_api(keywords, location, max_start=250, strict=False):
+    """Fetch job listings from LinkedIn's guest API via curl. No browser needed.
+
+    strict=True raises when the endpoint fails, so the orchestrator can tell a
+    source failure apart from a successful search with zero results.
+    """
     from urllib.parse import quote
     kw = quote(keywords)
     loc = quote(location)
@@ -109,7 +114,10 @@ def fetch_jobs_from_guest_api(keywords, location, max_start=250):
     for start in range(0, max_start + 1, 25):
         code, htmltxt = _curl(GUEST_API.format(keywords=kw, location=loc, start=start))
         if code != 200:
-            print(f"    [warn] start={start}: giving up after retries (http={code})", flush=True)
+            msg = f"start={start}: giving up after retries (http={code})"
+            if strict:
+                raise RuntimeError(msg)
+            print(f"    [warn] {msg}", flush=True)
             break
         cards = _parse_cards(htmltxt)
         for c in cards:

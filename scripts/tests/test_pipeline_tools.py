@@ -8,10 +8,12 @@ Run:
 import contextlib
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from openpyxl import Workbook, load_workbook
 
@@ -20,6 +22,7 @@ sys.path.insert(0, str(SCRIPTS_DIR))
 
 import journal  # noqa: E402
 import search_adzuna as adzuna  # noqa: E402
+import search_jobs  # noqa: E402
 import validate_tailoring as vt  # noqa: E402
 import verify_review as vr  # noqa: E402
 
@@ -163,6 +166,88 @@ class AdzunaJobIdTests(unittest.TestCase):
                 added, skipped = journal.add_jobs([job], path)
             self.assertEqual((added, skipped), (0, 1))
             self.assertEqual(load_workbook(path)['Jobs'].max_row, 2)
+
+
+class SearchJobsZeroResultTests(unittest.TestCase):
+    @mock.patch("search_jobs.run_linkedin")
+    @mock.patch("search_jobs.run_adzuna")
+    def test_zero_results_from_both_sources_is_success(self, adzuna, linkedin):
+        adzuna.return_value = ([], True, "")
+        linkedin.return_value = ([], True, "")
+        result = search_jobs.resolve_sources({}, "")
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["jobs"], [])
+        self.assertIn("no new jobs", result["reason"])
+
+    @mock.patch("search_jobs.run_linkedin")
+    @mock.patch("search_jobs.run_adzuna")
+    def test_both_sources_error_is_failure(self, adzuna, linkedin):
+        adzuna.return_value = ([], False, "api error")
+        linkedin.return_value = ([], False, "timeout")
+        result = search_jobs.resolve_sources({}, "")
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["source"], "none")
+
+    @mock.patch("search_jobs.run_linkedin")
+    @mock.patch("search_jobs.run_adzuna")
+    def test_one_working_source_with_zero_jobs_is_success(self, adzuna, linkedin):
+        adzuna.return_value = ([], False, "api error")
+        linkedin.return_value = ([], True, "")
+        result = search_jobs.resolve_sources({}, "")
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["source"], "linkedin")
+        self.assertIn("no new jobs", result["reason"])
+
+    @mock.patch("search_jobs.run_linkedin")
+    @mock.patch("search_jobs.run_adzuna")
+    def test_adzuna_jobs_skip_linkedin_fallback(self, adzuna, linkedin):
+        adzuna.return_value = ([{"title": "Product Manager"}], True, "")
+        result = search_jobs.resolve_sources({}, "")
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["source"], "adzuna")
+        linkedin.assert_not_called()
+
+    @mock.patch("search_jobs._write_empty_result")
+    @mock.patch("search_jobs.resolve_sources")
+    @mock.patch("search_jobs.li.load_config")
+    def test_main_zero_results_exits_normally(self, load_config, resolve, write_empty):
+        load_config.return_value = {"search": {"keywords": "product manager"}}
+        resolve.return_value = {"jobs": [], "source": "adzuna+linkedin", "raw": 0,
+                                "ok": True, "reason": "no new jobs"}
+        search_jobs.main()
+        write_empty.assert_called_once_with(mock.ANY, "adzuna+linkedin", 0, "no new jobs")
+
+    @mock.patch("search_jobs.run_linkedin")
+    @mock.patch("search_jobs.run_adzuna")
+    def test_zero_result_writes_empty_extract_and_ok_status(self, adzuna, linkedin):
+        adzuna.return_value = ([], True, "")
+        linkedin.return_value = ([], True, "")
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            with mock.patch.object(search_jobs.li, "OUTPUT_DIR", out), \
+                 mock.patch.object(search_jobs.li, "STATUS_PATH", out / "search_status.json"), \
+                 mock.patch.object(search_jobs.li, "load_config", return_value={
+                     "search": {"keywords": "product manager", "max_results_per_search": 70}
+                 }):
+                search_jobs.main()
+            self.assertEqual(json.loads((out / "linkedin_extract.json").read_text()), [])
+            status = json.loads((out / "search_status.json").read_text())
+            self.assertTrue(status["ok"])
+            self.assertEqual(status["kept"], 0)
+            self.assertIn("no new jobs", status["reason"])
+
+    @mock.patch("search_jobs.li.write_status")
+    @mock.patch("search_jobs.resolve_sources")
+    @mock.patch("search_jobs.li.load_config")
+    def test_main_source_failure_exits_nonzero(self, load_config, resolve, write_status):
+        load_config.return_value = {"search": {"keywords": "product manager"}}
+        reason = "both sources failed: Adzuna: api error; LinkedIn: timeout"
+        resolve.return_value = {"jobs": [], "source": "none", "raw": 0,
+                                "ok": False, "reason": reason}
+        with self.assertRaises(SystemExit) as cm:
+            search_jobs.main()
+        self.assertEqual(cm.exception.code, 1)
+        write_status.assert_called_once_with(False, reason, 0, 0, "none")
 
 
 class VerbatimValidatorTests(unittest.TestCase):
